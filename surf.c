@@ -20,17 +20,12 @@
 
 #include <gdk/gdk.h>
 #include <gdk/gdkkeysyms.h>
-#include <gdk/gdkx.h>
 #include <gio/gunixfdlist.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
-#include <gtk/gtkx.h>
 #include <gcr/gcr.h>
 #include <JavaScriptCore/JavaScript.h>
 #include <webkit2/webkit2.h>
-#include <X11/X.h>
-#include <X11/Xatom.h>
-#include <glib.h>
 
 #include "arg.h"
 #include "common.h"
@@ -38,7 +33,17 @@
 #define LENGTH(x)               (sizeof(x) / sizeof(x[0]))
 #define CLEANMASK(mask)         (mask & (MODKEY|GDK_SHIFT_MASK))
 
-enum { AtomFind, AtomGo, AtomUri, AtomUTF8, AtomLast };
+static const char *dbus_interface_xml =
+"<node>"
+"  <interface name='org.suckless.Surf'>"
+"    <method name='OpenUri'>"
+"      <arg name='uri' type='s' direction='in'/>"
+"    </method>"
+"    <method name='Find'>"
+"      <arg name='needle' type='s' direction='in'/>"
+"    </method>"
+"  </interface>"
+"</node>";
 
 enum {
 	OnDoc   = WEBKIT_HIT_TEST_RESULT_CONTEXT_DOCUMENT,
@@ -108,7 +113,6 @@ typedef struct Client {
 	WebKitHitTestResult *mousepos;
 	GTlsCertificate *cert, *failedcert;
 	GTlsCertificateFlags tlserr;
-	Window xid;
 	guint64 pageid;
 	int progress, fullscreen, https, insecure, errorpage;
 	const char *title, *overtitle, *targeturi;
@@ -158,8 +162,6 @@ static const char *getcurrentuserhomedir(void);
 static Client *newclient(Client *c);
 static void loaduri(Client *c, const Arg *a);
 static const char *geturi(Client *c);
-static void setatom(Client *c, int a, const char *v);
-static const char *getatom(Client *c, int a);
 static void updatetitle(Client *c);
 static void gettogglestats(Client *c);
 static void getpagestats(Client *c);
@@ -173,7 +175,6 @@ static const char *getstyle(const char *uri);
 static void setstyle(Client *c, const char *file);
 static void runscript(Client *c);
 static void evalscript(Client *c, const char *jsstr, ...);
-static void updatewinid(Client *c);
 static void handleplumb(Client *c, const char *uri);
 static void newwindow(Client *c, const Arg *a, int noembed);
 static void spawn(Client *c, const Arg *a);
@@ -187,8 +188,6 @@ static void initwebextensions(WebKitWebContext *wc, Client *c);
 static GtkWidget *createview(WebKitWebView *v, WebKitNavigationAction *a,
                              Client *c);
 static gboolean buttonreleased(GtkWidget *w, GdkEvent *e, Client *c);
-static GdkFilterReturn processx(GdkXEvent *xevent, GdkEvent *event,
-                                gpointer d);
 static gboolean winevent(GtkWidget *w, GdkEvent *e, Client *c);
 static void showview(WebKitWebView *v, Client *c);
 static GtkWidget *createwindow(Client *c);
@@ -246,11 +245,7 @@ static void clickexternplayer(Client *c, const Arg *a, WebKitHitTestResult *h);
 static char winid[64];
 static char togglestats[11];
 static char pagestats[2];
-static Atom atoms[AtomLast];
-static Window embed;
-static int showxid;
 static int cookiepolicy;
-static Display *dpy;
 static Client *clients;
 static GdkDevice *gdkkb;
 static char *stylefile;
@@ -258,6 +253,8 @@ static const char *useragent;
 static Parameter *curconfig;
 static int modparams[ParameterLast];
 static int spair[2];
+static GDBusConnection *dbus_conn;
+static guint dbus_id;
 char *argv0;
 
 static ParamName loadtransient[] = {
@@ -316,11 +313,38 @@ die(const char *errstr, ...)
        exit(1);
 }
 
+static void
+dbus_method_call(GDBusConnection *connection, const char *sender,
+                 const char *object_path, const char *interface_name,
+                 const char *method_name, GVariant *parameters,
+                 GDBusMethodInvocation *invocation, gpointer user_data)
+{
+	if (g_strcmp0(method_name, "OpenUri") == 0) {
+		const char *uri;
+		g_variant_get(parameters, "(&s)", &uri);
+		Arg a = { .v = uri };
+		newwindow(NULL, &a, 1);
+		g_dbus_method_invocation_return_value(invocation, NULL);
+	} else if (g_strcmp0(method_name, "Find") == 0) {
+		const char *needle;
+		g_variant_get(parameters, "(&s)", &needle);
+		if (clients) {
+			Arg a = { .v = needle };
+			find(clients, &a);
+		}
+		g_dbus_method_invocation_return_value(invocation, NULL);
+	} else {
+		g_dbus_method_invocation_return_error(invocation,
+			G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
+			"Unknown method");
+	}
+}
+
 void
 usage(void)
 {
 	die("usage: surf [-bBdDfFgGiIkKmMnNsStTvwxX]\n"
-	    "[-a cookiepolicies ] [-c cookiefile] [-C stylefile] [-e xid]\n"
+	    "[-a cookiepolicies ] [-c cookiefile] [-C stylefile]\n"
 	    "[-r scriptfile] [-u useragent] [-z zoomlevel] [uri]\n");
 }
 
@@ -336,16 +360,27 @@ setup(void)
 	if (signal(SIGHUP, sighup) == SIG_ERR)
 		die("Can't install SIGHUP handler");
 
-	if (!(dpy = XOpenDisplay(NULL)))
-		die("Can't open default display");
-
-	/* atoms */
-	atoms[AtomFind] = XInternAtom(dpy, "_SURF_FIND", False);
-	atoms[AtomGo] = XInternAtom(dpy, "_SURF_GO", False);
-	atoms[AtomUri] = XInternAtom(dpy, "_SURF_URI", False);
-	atoms[AtomUTF8] = XInternAtom(dpy, "UTF8_STRING", False);
-
 	gtk_init(NULL, NULL);
+
+	/* D-Bus */
+	GError *error = NULL;
+	dbus_conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+	if (dbus_conn) {
+		GDBusInterfaceVTable vtable = { dbus_method_call, NULL, NULL };
+		GDBusNodeInfo *introspection_data =
+			g_dbus_node_info_new_for_xml(dbus_interface_xml, &error);
+		if (introspection_data) {
+			dbus_id = g_dbus_connection_register_object(dbus_conn,
+				"/org/suckless/Surf",
+				introspection_data->interfaces[0],
+				&vtable, NULL, NULL, &error);
+			g_dbus_node_info_unref(introspection_data);
+		}
+		if (error) {
+			g_warning("Failed to register D-Bus object: %s", error->message);
+			g_error_free(error);
+		}
+	}
 
 	gdpy = gdk_display_get_default();
 
@@ -587,8 +622,6 @@ loaduri(Client *c, const Arg *a)
 			free(apath);
 	}
 
-	setatom(c, AtomUri, url);
-
 	if (strcmp(url, geturi(c)) == 0) {
 		reload(c, a);
 	} else {
@@ -607,37 +640,6 @@ geturi(Client *c)
 	if (!(uri = webkit_web_view_get_uri(c->view)))
 		uri = "about:blank";
 	return uri;
-}
-
-void
-setatom(Client *c, int a, const char *v)
-{
-	XChangeProperty(dpy, c->xid,
-	                atoms[a], atoms[AtomUTF8], 8, PropModeReplace,
-	                (unsigned char *)v, strlen(v) + 1);
-	XSync(dpy, False);
-}
-
-const char *
-getatom(Client *c, int a)
-{
-	static char buf[BUFSIZ];
-	Atom adummy;
-	int idummy;
-	unsigned long ldummy;
-	unsigned char *p = NULL;
-
-	XSync(dpy, False);
-	XGetWindowProperty(dpy, c->xid,
-	                   atoms[a], 0L, BUFSIZ, False, atoms[AtomUTF8],
-	                   &adummy, &idummy, &ldummy, &ldummy, &p);
-	if (p)
-		strncpy(buf, (char *)p, LENGTH(buf) - 1);
-	else
-		buf[0] = '\0';
-	XFree(p);
-
-	return buf;
 }
 
 void
@@ -981,12 +983,6 @@ evalscript(Client *c, const char *jsstr, ...)
 }
 
 void
-updatewinid(Client *c)
-{
-	snprintf(winid, LENGTH(winid), "%lu", c->xid);
-}
-
-void
 handleplumb(Client *c, const char *uri)
 {
 	Arg a = (Arg)PLUMB(uri);
@@ -1014,11 +1010,6 @@ newwindow(Client *c, const Arg *a, int noembed)
 		cmd[i++] = stylefile;
 	}
 	cmd[i++] = curconfig[DiskCache].val.i ? "-D" : "-d";
-	if (embed && !noembed) {
-		cmd[i++] = "-e";
-		snprintf(tmp, LENGTH(tmp), "%lu", embed);
-		cmd[i++] = tmp;
-	}
 	cmd[i++] = curconfig[RunInFullscreen].val.i ? "-F" : "-f" ;
 	cmd[i++] = curconfig[Geolocation].val.i ?     "-G" : "-g" ;
 	cmd[i++] = curconfig[LoadImages].val.i ?      "-I" : "-i" ;
@@ -1035,8 +1026,6 @@ newwindow(Client *c, const Arg *a, int noembed)
 		cmd[i++] = "-u";
 		cmd[i++] = fulluseragent;
 	}
-	if (showxid)
-		cmd[i++] = "-w";
 	cmd[i++] = curconfig[Certificate].val.i ? "-X" : "-x" ;
 	/* do not keep zoom level */
 	cmd[i++] = "--";
@@ -1051,8 +1040,6 @@ void
 spawn(Client *c, const Arg *a)
 {
 	if (fork() == 0) {
-		if (dpy)
-			close(ConnectionNumber(dpy));
 		close(spair[0]);
 		close(spair[1]);
 		setsid();
@@ -1088,13 +1075,15 @@ cleanup(void)
 	while (clients)
 		destroyclient(clients);
 
+	if (dbus_conn)
+		g_dbus_connection_unregister_object(dbus_conn, dbus_id);
+
 	close(spair[0]);
 	close(spair[1]);
 	g_free(cookiefile);
 	g_free(scriptfile);
 	g_free(stylefile);
 	g_free(cachedir);
-	XCloseDisplay(dpy);
 }
 
 WebKitWebView *
@@ -1283,31 +1272,6 @@ buttonreleased(GtkWidget *w, GdkEvent *e, Client *c)
 	return FALSE;
 }
 
-GdkFilterReturn
-processx(GdkXEvent *e, GdkEvent *event, gpointer d)
-{
-	Client *c = (Client *)d;
-	XPropertyEvent *ev;
-	Arg a;
-
-	if (((XEvent *)e)->type == PropertyNotify) {
-		ev = &((XEvent *)e)->xproperty;
-		if (ev->state == PropertyNewValue) {
-			if (ev->atom == atoms[AtomFind]) {
-				find(c, NULL);
-
-				return GDK_FILTER_REMOVE;
-			} else if (ev->atom == atoms[AtomGo]) {
-				a.v = getatom(c, AtomGo);
-				loaduri(c, &a);
-
-				return GDK_FILTER_REMOVE;
-			}
-		}
-	}
-	return GDK_FILTER_CONTINUE;
-}
-
 gboolean
 winevent(GtkWidget *w, GdkEvent *e, Client *c)
 {
@@ -1325,7 +1289,6 @@ winevent(GtkWidget *w, GdkEvent *e, Client *c)
 				    keys[i].keyval &&
 				    CLEANMASK(e->key.state) == keys[i].mod &&
 				    keys[i].func) {
-					updatewinid(c);
 					keys[i].func(c, &(keys[i].arg));
 					return TRUE;
 				}
@@ -1365,20 +1328,12 @@ showview(WebKitWebView *v, Client *c)
 	gtk_widget_grab_focus(GTK_WIDGET(c->view));
 
 	gwin = gtk_widget_get_window(GTK_WIDGET(c->win));
-	c->xid = gdk_x11_window_get_xid(gwin);
-	updatewinid(c);
-	if (showxid) {
-		gdk_display_sync(gtk_widget_get_display(c->win));
-		puts(winid);
-		fflush(stdout);
-	}
 
 	if (curconfig[HideBackground].val.i)
 		webkit_web_view_set_background_color(c->view, &bgcolor);
 
 	if (!curconfig[KioskMode].val.i) {
 		gdk_window_set_events(gwin, GDK_ALL_EVENTS_MASK);
-		gdk_window_add_filter(gwin, processx, c);
 	}
 
 	if (curconfig[RunInFullscreen].val.i)
@@ -1387,9 +1342,6 @@ showview(WebKitWebView *v, Client *c)
 	if (curconfig[ZoomLevel].val.f != 1.0)
 		webkit_web_view_set_zoom_level(c->view,
 		                               curconfig[ZoomLevel].val.f);
-
-	setatom(c, AtomFind, "");
-	setatom(c, AtomUri, "about:blank");
 }
 
 GtkWidget *
@@ -1398,21 +1350,17 @@ createwindow(Client *c)
 	char *wmstr;
 	GtkWidget *w;
 
-	if (embed) {
-		w = gtk_plug_new(embed);
-	} else {
-		w = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+	w = gtk_window_new(GTK_WINDOW_TOPLEVEL);
 
-		wmstr = g_path_get_basename(argv0);
-		gtk_window_set_wmclass(GTK_WINDOW(w), wmstr, "Surf");
-		g_free(wmstr);
+	wmstr = g_path_get_basename(argv0);
+	gtk_window_set_wmclass(GTK_WINDOW(w), wmstr, "Surf");
+	g_free(wmstr);
 
-		wmstr = g_strdup_printf("%s[%"PRIu64"]", "Surf", c->pageid);
-		gtk_window_set_role(GTK_WINDOW(w), wmstr);
-		g_free(wmstr);
+	wmstr = g_strdup_printf("%s[%"PRIu64"]", "Surf", c->pageid);
+	gtk_window_set_role(GTK_WINDOW(w), wmstr);
+	g_free(wmstr);
 
-		gtk_window_set_default_size(GTK_WINDOW(w), winsize[0], winsize[1]);
-	}
+	gtk_window_set_default_size(GTK_WINDOW(w), winsize[0], winsize[1]);
 
 	g_signal_connect(G_OBJECT(w), "destroy",
 	                 G_CALLBACK(destroywin), c);
@@ -1484,7 +1432,6 @@ loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
 
 	switch (e) {
 	case WEBKIT_LOAD_STARTED:
-		setatom(c, AtomUri, uri);
 		c->title = uri;
 		c->https = c->insecure = 0;
 		seturiparameters(c, uri, loadtransient);
@@ -1494,12 +1441,10 @@ loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
 			g_clear_object(&c->failedcert);
 		break;
 	case WEBKIT_LOAD_REDIRECTED:
-		setatom(c, AtomUri, uri);
 		c->title = uri;
 		seturiparameters(c, uri, loadtransient);
 		break;
 	case WEBKIT_LOAD_COMMITTED:
-		setatom(c, AtomUri, uri);
 		c->title = uri;
 		seturiparameters(c, uri, loadcommitted);
 		c->https = webkit_web_view_get_tls_info(c->view, &c->cert,
@@ -1949,7 +1894,7 @@ find(Client *c, const Arg *a)
 		else
 			webkit_find_controller_search_previous(c->finder);
 	} else {
-		s = getatom(c, AtomFind);
+		s = a->v;
 		f = webkit_find_controller_get_search_text(c->finder);
 
 		if (g_strcmp0(f, s) == 0) /* reset search */
@@ -2024,9 +1969,6 @@ main(int argc, char *argv[])
 		defconfig[DiskCache].val.i = 1;
 		defconfig[DiskCache].prio = 2;
 		break;
-	case 'e':
-		embed = strtol(EARGF(usage()), NULL, 0);
-		break;
 	case 'f':
 		defconfig[RunInFullscreen].val.i = 0;
 		defconfig[RunInFullscreen].prio = 2;
@@ -2099,9 +2041,6 @@ main(int argc, char *argv[])
 		break;
 	case 'v':
 		die("surf-"VERSION", see LICENSE for © details\n");
-	case 'w':
-		showxid = 1;
-		break;
 	case 'x':
 		defconfig[Certificate].val.i = 0;
 		defconfig[Certificate].prio = 2;

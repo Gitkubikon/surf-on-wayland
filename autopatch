@@ -1,0 +1,63 @@
+#!/bin/bash
+# autopatch.sh
+# Usage: ./autopatch homepage urlfilter websearch ...
+
+set -e
+
+PATCHDIR="./patches"
+mkdir -p "$PATCHDIR"
+
+download_patch() {
+    local name="$1"
+    local page url diffname
+
+    echo ">>> Fetching patch page for '$name'..."
+    page=$(curl -s "https://surf.suckless.org/patches/$name/")
+
+    # Get the latest .diff (highest version number)
+    diffname=$(echo "$page" | grep -oE 'surf-[0-9.]+-[^"]+\.diff' | sort -V | tail -n1)
+
+    if [ -z "$diffname" ]; then
+        echo "!!! No patch file found for $name"
+        return 1
+    fi
+
+    url="https://surf.suckless.org/patches/$name/$diffname"
+    echo ">>> Downloading $url"
+    curl -s -o "$PATCHDIR/$diffname" "$url"
+    echo "$PATCHDIR/$diffname"
+}
+
+apply_patch() {
+    local patchfile="$1"
+    echo ">>> Trying $patchfile"
+
+    if patch -p1 -i "$patchfile"; then
+        echo ">>> Applied $patchfile, testing build..."
+        if make clean && make; then
+            echo ">>> Build succeeded with $patchfile"
+        else
+            echo "!!! Build failed with $patchfile, reverting..."
+            patch -R -p1 -i "$patchfile" >/dev/null 2>&1 || true
+            rm -f "$patchfile"
+            make clean
+        fi
+    else
+        echo "!!! Failed to apply $patchfile, removing..."
+        rm -f "$patchfile"
+    fi
+}
+
+# Download + apply requested patches
+for name in "$@"; do
+    patchfile=$(download_patch "$name" || true)
+    [ -n "$patchfile" ] && apply_patch "$patchfile"
+done
+
+echo ">>> Final build & install..."
+make clean
+make
+sudo make install
+
+echo ">>> Done!"
+
